@@ -54,6 +54,43 @@ function requireAdmin(req, res, next) {
   }
 }
 
+// ---------- DIAGNOSTIC HEALTH ----------
+// Public, read-only. Reports which MongoDB database this admin backend is
+// ACTUALLY connected to, plus live row counts. Use this to confirm the admin
+// panel and the main app share the same database: open
+//   https://adminbackend.vooggly.com/api/admin/health
+// and compare `ridesTotal` with the main app's live rides. If the DB name/host
+// differs or the counts don't match, the admin backend is pointed at the wrong
+// database (a deploy/env issue) — that is the root cause of "posted rides don't
+// appear in the admin panel". No secrets are exposed.
+router.get("/health", async (req, res) => {
+  try {
+    const mongoose = require("mongoose");
+    const conn = mongoose.connection;
+    const host = (conn && conn.host) || "(unknown)";
+    const dbName = (conn && conn.name) || "(unknown)";
+    const ready = conn && conn.readyState; // 1 = connected
+    let ridesTotal = null, usersTotal = null, newestRideAt = null;
+    if (ready === 1) {
+      ridesTotal = await Ride.countDocuments({});
+      usersTotal = await User.countDocuments({});
+      const newest = await Ride.findOne({}).sort({ createdAt: -1 }).select("createdAt from to").lean();
+      newestRideAt = newest ? { createdAt: newest.createdAt, from: newest.from, to: newest.to } : null;
+    }
+    res.json({
+      success: true,
+      service: "admin-backend",
+      db: { host, name: dbName, connected: ready === 1 },
+      ridesTotal,
+      usersTotal,
+      newestRide: newestRideAt,
+      serverTime: new Date().toISOString(),
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
 // ---------- AUTH ----------
 router.post("/login", (req, res) => {
   const { username, password } = req.body || {};
@@ -220,7 +257,10 @@ router.delete("/coupons/:id", requireAdmin, async (req, res) => {
 // ---------- RIDES / BOOKINGS ----------
 router.get("/rides", requireAdmin, async (req, res) => {
   try {
-    const rides = await Ride.find({}).sort({ createdAt: -1 });
+    // .lean() returns the RAW stored documents, so fields the admin schema
+    // doesn't declare (status, farePerSeat, stops, userId, …) still come through
+    // and the admin shows complete, accurate ride details.
+    const rides = await Ride.find({}).sort({ createdAt: -1 }).lean();
 
     // Legacy bookings (old "Booking" collection).
     const bookings = await Booking.find({}).sort({ createdAt: -1 });
@@ -236,9 +276,25 @@ router.get("/rides", requireAdmin, async (req, res) => {
 
     const last10 = (p) => String(p || "").replace(/\D/g, "").slice(-10);
 
+    // Resolve all posters in ONE query instead of up to 4 lookups PER ride.
+    // The old per-ride findUserByPhone (N+1) made this endpoint do hundreds of
+    // serialised queries as rides grew, which could time out and leave the admin
+    // panel showing NO rides. We fetch every candidate phone variant at once and
+    // index posters by their last-10 digits.
+    const phoneSet = new Set();
+    for (const r of rides) {
+      for (const p of phoneVariants(r.userPhone)) phoneSet.add(p);
+    }
+    const posters = phoneSet.size
+      ? await User.find({ phone: { $in: [...phoneSet] } }).select("phone fullName photo").lean()
+      : [];
+    const posterByLast10 = new Map();
+    posters.forEach((u) => { posterByLast10.set(last10(u.phone), u); });
+
     const data = [];
     for (const r of rides) {
-      const poster = await findUserByPhone(r.userPhone);
+      try {
+      const poster = posterByLast10.get(last10(r.userPhone)) || null;
       const legacy = bookingByRide[String(r._id)] || [];
       const confirmed = reqByRide[String(r._id)] || [];
 
@@ -263,11 +319,16 @@ router.get("/rides", requireAdmin, async (req, res) => {
 
       data.push({
         _id: r._id, from: r.from, to: r.to, date: r.date, time: r.time, vehicle: r.vehicle,
-        seatsAvailable: r.seatsAvailable, viewCount: r.viewCount || 0, createdAt: r.createdAt,
+        seatsAvailable: r.seatsAvailable, farePerSeat: r.farePerSeat || 0, status: r.status || "active",
+        stops: r.stops || [], viewCount: r.viewCount || 0, createdAt: r.createdAt,
         poster: { phone: r.userPhone || "", name: poster?.fullName || "Vooggly Rider", photo: poster?.photo || "" },
         bookedCount: riders.length, rodeCount,
         riders,
       });
+      } catch (rowErr) {
+        // One malformed ride must never blank the whole admin list.
+        console.error("admin/rides row error for", String(r && r._id), rowErr.message);
+      }
     }
     res.json({ success: true, count: data.length, data });
   } catch (err) {
